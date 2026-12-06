@@ -12,24 +12,34 @@ class ActionButtons extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final s    = ref.watch(gameControllerProvider);
+    final s = ref.watch(gameControllerProvider);
     final ctrl = ref.read(gameControllerProvider.notifier);
 
-    final canPlay  = s.totalSelectedBet > 0 && s.credits >= s.totalSelectedBet;
-    final canRebet = s.totalSelectedBet == 0 &&
+    final canPlay = s.totalSelectedBet > 0 && s.credits >= s.totalSelectedBet;
+    final canRebet =
+        s.totalSelectedBet == 0 &&
         s.totalLastBet > 0 &&
         s.credits >= s.totalLastBet;
-    final isDouble   = s.canDouble;
-    final playEnabled = !s.isBusy && (isDouble || canPlay || canRebet);
+    final canEnterDouble = s.canDouble;
+    final inDouble = s.doublingActive;
+    final isDouble = canEnterDouble || inDouble;
+    final playEnabled = !s.isBusy && (canEnterDouble || canPlay || canRebet);
+    final doubleChoiceEnabled =
+        inDouble &&
+        s.doubleResult == DoubleResult.none &&
+        s.doubleWinner == null &&
+        s.doubleHighlight == null;
 
     final cashoutEnabled = s.doublingActive
-        ? s.doubleResult == DoubleResult.none
+        ? s.doubleResult == DoubleResult.none && s.doubleHighlight == null
         : (!s.isBusy && s.winnings > 0);
-    final VoidCallback cashoutAction =
-        s.doublingActive ? ctrl.cancelDoubleAndCashout : ctrl.cashout;
+    final VoidCallback cashoutAction = s.doublingActive
+        ? ctrl.cancelDoubleAndCashout
+        : ctrl.cashout;
 
     // COLLECT button (very dark grey, like the image)
     final Widget collectBtn = _ArcadeButton(
+      key: const ValueKey('collect'),
       label: 'COLLECT',
       topColor: const Color(0xFF4B5563),
       bottomColor: const Color(0xFF1F2937),
@@ -40,56 +50,73 @@ class ActionButtons extends ConsumerWidget {
       flex: 2,
     );
 
+    // En reposo esta posición pertenece físicamente a DOUBLE. Se habilita y
+    // conserva su lugar cuando existe un premio que puede arriesgarse.
+    final Widget doubleIdleBtn = _ArcadeButton(
+      key: const ValueKey('double-idle'),
+      label: 'DOUBLE',
+      topColor: const Color(0xFF8B5CF6),
+      bottomColor: const Color(0xFF6D28D9),
+      shadowColor: const Color(0xFF4C1D95),
+      textColor: Colors.white,
+      enabled: false,
+      onTap: ctrl.playOrDouble,
+      flex: 2,
+    );
+
     // ← arrow
     final Widget leftBtn = _ArcadeButton(
+      key: const ValueKey('left'),
       icon: Icons.arrow_back_rounded,
       topColor: const Color(0xFF6B7280),
       bottomColor: const Color(0xFF374151),
       shadowColor: const Color(0xFF111827),
       textColor: Colors.white,
-      enabled: !s.isBusy,
-      onTap: ctrl.clearBetsAndHighlights,
+      enabled: doubleChoiceEnabled,
+      onTap: () => ctrl.chooseDouble('left'),
       flex: 1,
     );
 
-    // → arrow — repeats last bet
+    // → arrow — right choice in double-up mode
     final Widget rightBtn = _ArcadeButton(
+      key: const ValueKey('right'),
       icon: Icons.arrow_forward_rounded,
       topColor: const Color(0xFF6B7280),
       bottomColor: const Color(0xFF374151),
       shadowColor: const Color(0xFF111827),
       textColor: Colors.white,
-      enabled: !s.isBusy && s.totalLastBet > 0,
-      onTap: () {
-        if (s.credits >= s.totalLastBet && s.totalLastBet > 0) {
-          ctrl.playOrDouble();
-        }
-      },
+      enabled: doubleChoiceEnabled,
+      onTap: () => ctrl.chooseDouble('right'),
       flex: 1,
     );
 
     // START / DOBLAR / REPETIR button (green or purple)
     String startLabel;
-    Color topGreen   = const Color(0xFF22C55E);
-    Color botGreen   = const Color(0xFF15803D);
+    Color topGreen = const Color(0xFF22C55E);
+    Color botGreen = const Color(0xFF15803D);
     Color shadowGreen = const Color(0xFF14532D);
     Color topColor;
     Color bottomColor;
     Color shadowC;
     if (isDouble) {
-      startLabel = 'DOBLAR';
-      topColor    = const Color(0xFF8B5CF6);
+      startLabel = 'DOUBLE';
+      topColor = const Color(0xFF8B5CF6);
       bottomColor = const Color(0xFF6D28D9);
-      shadowC     = const Color(0xFF4C1D95);
+      shadowC = const Color(0xFF4C1D95);
     } else if (canRebet) {
       startLabel = 'REPETIR';
-      topColor   = topGreen; bottomColor = botGreen; shadowC = shadowGreen;
+      topColor = topGreen;
+      bottomColor = botGreen;
+      shadowC = shadowGreen;
     } else {
       startLabel = 'START';
-      topColor   = topGreen; bottomColor = botGreen; shadowC = shadowGreen;
+      topColor = topGreen;
+      bottomColor = botGreen;
+      shadowC = shadowGreen;
     }
 
     final Widget startBtn = _ArcadeButton(
+      key: const ValueKey('start'),
       label: startLabel,
       topColor: topColor,
       bottomColor: bottomColor,
@@ -102,8 +129,24 @@ class ActionButtons extends ConsumerWidget {
 
     // When winning: DOBLAR left, COLLECT right
     final List<Widget> buttons = isDouble
-        ? [startBtn, const SizedBox(width: 6), leftBtn, const SizedBox(width: 6), rightBtn, const SizedBox(width: 6), collectBtn]
-        : [collectBtn, const SizedBox(width: 6), leftBtn, const SizedBox(width: 6), rightBtn, const SizedBox(width: 6), startBtn];
+        ? [
+            startBtn,
+            const SizedBox(width: 6),
+            leftBtn,
+            const SizedBox(width: 6),
+            rightBtn,
+            const SizedBox(width: 6),
+            collectBtn,
+          ]
+        : [
+            doubleIdleBtn,
+            const SizedBox(width: 6),
+            leftBtn,
+            const SizedBox(width: 6),
+            rightBtn,
+            const SizedBox(width: 6),
+            startBtn,
+          ];
 
     return Row(children: buttons);
   }
@@ -121,6 +164,7 @@ class _ArcadeButton extends StatefulWidget {
   final int flex;
 
   const _ArcadeButton({
+    super.key,
     this.label,
     this.icon,
     required this.topColor,
@@ -138,6 +182,12 @@ class _ArcadeButton extends StatefulWidget {
 
 class _ArcadeButtonState extends State<_ArcadeButton> {
   bool _pressed = false;
+
+  @override
+  void didUpdateWidget(covariant _ArcadeButton oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!widget.enabled) _pressed = false;
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -176,7 +226,7 @@ class _ArcadeButtonState extends State<_ArcadeButton> {
             alignment: Alignment.center,
             transform: Matrix4.identity()
               ..setEntry(3, 2, 0.002) // Factor de perspectiva POV
-              ..rotateX(-0.35),       // Inclinación hacia atrás (~20 grados)
+              ..rotateX(-0.35), // Inclinación hacia atrás (~20 grados)
             child: Stack(
               children: [
                 AnimatedPositioned(
@@ -193,7 +243,9 @@ class _ArcadeButtonState extends State<_ArcadeButton> {
                         end: Alignment.bottomCenter,
                         colors: disabled
                             ? [
-                                const Color(0xFF9CA3AF), // Gris más oscuro si está deshabilitado
+                                const Color(
+                                  0xFF9CA3AF,
+                                ), // Gris más oscuro si está deshabilitado
                                 const Color(0xFF6B7280),
                               ]
                             : [
@@ -202,13 +254,15 @@ class _ArcadeButtonState extends State<_ArcadeButton> {
                               ],
                       ),
                       borderRadius: BorderRadius.circular(14),
-                      boxShadow: disabled ? null : const [
-                        BoxShadow(
-                          color: Color(0x99000000),
-                          offset: Offset(0, 8),
-                          blurRadius: 6,
-                        )
-                      ]
+                      boxShadow: disabled
+                          ? null
+                          : const [
+                              BoxShadow(
+                                color: Color(0x99000000),
+                                offset: Offset(0, 8),
+                                blurRadius: 6,
+                              ),
+                            ],
                     ),
                     padding: EdgeInsets.only(
                       top: 2,
@@ -224,44 +278,83 @@ class _ArcadeButtonState extends State<_ArcadeButton> {
                           end: Alignment.bottomRight,
                           colors: disabled
                               ? [
-                                  Color.lerp(const Color(0xFF4B5563), widget.topColor, 0.3)!,
-                                  Color.lerp(const Color(0xFF4B5563), widget.topColor, 0.3)!,
-                                  Color.lerp(const Color(0xFF374151), widget.bottomColor, 0.3)!,
-                                  Color.lerp(const Color(0xFF374151), widget.bottomColor, 0.3)!,
+                                  Color.lerp(
+                                    const Color(0xFF4B5563),
+                                    widget.topColor,
+                                    0.3,
+                                  )!,
+                                  Color.lerp(
+                                    const Color(0xFF4B5563),
+                                    widget.topColor,
+                                    0.3,
+                                  )!,
+                                  Color.lerp(
+                                    const Color(0xFF374151),
+                                    widget.bottomColor,
+                                    0.3,
+                                  )!,
+                                  Color.lerp(
+                                    const Color(0xFF374151),
+                                    widget.bottomColor,
+                                    0.3,
+                                  )!,
                                 ]
                               : [
-                                  Color.lerp(Colors.white, widget.topColor, 0.3)!,
+                                  Color.lerp(
+                                    Colors.white,
+                                    widget.topColor,
+                                    0.3,
+                                  )!,
                                   widget.topColor,
                                   widget.bottomColor,
-                                  Color.lerp(Colors.black, widget.bottomColor, 0.3)!,
+                                  Color.lerp(
+                                    Colors.black,
+                                    widget.bottomColor,
+                                    0.3,
+                                  )!,
                                 ],
                           stops: const [0.0, 0.3, 0.7, 1.0],
                         ),
                         borderRadius: BorderRadius.circular(10),
                         border: Border.all(
-                          color: disabled 
-                              ? Colors.white.withValues(alpha: 0.2) 
+                          color: disabled
+                              ? Colors.white.withValues(alpha: 0.2)
                               : Colors.white.withValues(alpha: 0.8),
                           width: 1.5,
                         ),
                       ),
                       alignment: Alignment.center,
                       child: widget.icon != null
-                          ? Icon(widget.icon, color: disabled ? Colors.white54 : widget.textColor, size: 28)
+                          ? Icon(
+                              widget.icon,
+                              color: disabled
+                                  ? Colors.white54
+                                  : widget.textColor,
+                              size: 28,
+                            )
                           : FittedBox(
                               fit: BoxFit.scaleDown,
                               child: Padding(
-                                padding: const EdgeInsets.symmetric(horizontal: 4),
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 4,
+                                ),
                                 child: Text(
                                   widget.label!,
                                   style: TextStyle(
                                     fontSize: 15,
                                     fontWeight: FontWeight.w900,
-                                    color: disabled ? Colors.white54 : widget.textColor,
+                                    color: disabled
+                                        ? Colors.white54
+                                        : widget.textColor,
                                     letterSpacing: 0.8,
-                                    shadows: disabled ? null : const [
-                                      Shadow(color: Color(0x88000000), offset: Offset(0, 1)),
-                                    ],
+                                    shadows: disabled
+                                        ? null
+                                        : const [
+                                            Shadow(
+                                              color: Color(0x88000000),
+                                              offset: Offset(0, 1),
+                                            ),
+                                          ],
                                   ),
                                 ),
                               ),

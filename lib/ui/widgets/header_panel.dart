@@ -1,6 +1,9 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../state/game_controller.dart';
 import '../../state/providers.dart';
 import '../screens/stats_screen.dart';
 import 'led_display.dart';
@@ -16,35 +19,71 @@ class HeaderPanel extends ConsumerWidget {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         const _TopActionRow(),
-        const SizedBox(height: 12),
-        _CountersRow(winnings: s.winnings, credits: s.credits),
+        const SizedBox(height: 6),
+        _CountersRow(winnings: s.winnings, credits: s.displayCredits),
       ],
     );
   }
 }
 
-class _TopActionRow extends StatelessWidget {
+class _TopActionRow extends ConsumerStatefulWidget {
   const _TopActionRow();
 
   @override
+  ConsumerState<_TopActionRow> createState() => _TopActionRowState();
+}
+
+class _TopActionRowState extends ConsumerState<_TopActionRow> {
+  Timer? _ticker;
+  bool _showingAd = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _ticker = Timer.periodic(const Duration(seconds: 30), (_) {
+      if (mounted) setState(() {});
+    });
+  }
+
+  @override
+  void dispose() {
+    _ticker?.cancel();
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
+    final state = ref.watch(gameControllerProvider);
+    final ctrl = ref.read(gameControllerProvider.notifier);
+    final freeReady = ctrl.canClaimReward && !state.isBusy;
+    final remaining = ctrl.rewardCooldownSeconds;
+    final freeLabel = freeReady
+        ? 'GRATIS\n+100'
+        : '${remaining ~/ 3600}H ${(remaining % 3600) ~/ 60}M\n+100';
+    final nextAdReward = GameController.adRewardForClaim(state.adsClaimedToday);
+
     return Row(
       mainAxisAlignment: MainAxisAlignment.spaceBetween,
       children: [
-        // Compras
         _HeaderButton(
-          icon: Icons.storefront_rounded,
-          label: 'COMPRAS',
+          icon: Icons.card_giftcard_rounded,
+          label: freeLabel,
           colors: const [Color(0xFF10B981), Color(0xFF047857)],
-          onTap: () => _soon(context),
+          onTap: freeReady ? ctrl.claimReward : null,
         ),
-        
-        // Ranking
+
         _HeaderButton(
-          icon: Icons.emoji_events_rounded,
-          label: 'RANKING',
+          icon: Icons.ondemand_video_rounded,
+          label: 'VIDEO ${state.adsClaimedToday}/4\n+$nextAdReward',
           colors: const [Color(0xFFF59E0B), Color(0xFFB45309)],
-          onTap: () => _soon(context),
+          onTap: ctrl.canClaimAdReward && !_showingAd
+              ? () async {
+                  setState(() => _showingAd = true);
+                  await Future.delayed(const Duration(milliseconds: 1200));
+                  await ctrl.claimAdReward();
+                  if (mounted) setState(() => _showingAd = false);
+                }
+              : null,
         ),
 
         // Estadísticas
@@ -52,9 +91,9 @@ class _TopActionRow extends StatelessWidget {
           icon: Icons.bar_chart_rounded,
           label: 'ESTADÍSTICAS',
           colors: const [Color(0xFF8B5CF6), Color(0xFF6D28D9)],
-          onTap: () => Navigator.of(context).push(
-            MaterialPageRoute(builder: (_) => const StatsScreen()),
-          ),
+          onTap: () => Navigator.of(
+            context,
+          ).push(MaterialPageRoute(builder: (_) => const StatsScreen())),
         ),
       ],
     );
@@ -65,7 +104,7 @@ class _HeaderButton extends StatelessWidget {
   final IconData icon;
   final String label;
   final List<Color> colors;
-  final VoidCallback onTap;
+  final VoidCallback? onTap;
 
   const _HeaderButton({
     required this.icon,
@@ -77,45 +116,49 @@ class _HeaderButton extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Expanded(
-      child: GestureDetector(
-        onTap: onTap,
-        child: Container(
-          margin: const EdgeInsets.symmetric(horizontal: 4),
-          padding: const EdgeInsets.symmetric(vertical: 10),
-          decoration: BoxDecoration(
-            gradient: LinearGradient(
-              begin: Alignment.topLeft,
-              end: Alignment.bottomRight,
-              colors: colors,
-            ),
-            borderRadius: BorderRadius.circular(14),
-            border: Border.all(
-              color: Colors.white.withValues(alpha: 0.2),
-              width: 1,
-            ),
-            boxShadow: [
-              BoxShadow(
-                color: colors[1].withValues(alpha: 0.5),
-                blurRadius: 8,
-                offset: const Offset(0, 4),
+      child: Opacity(
+        opacity: onTap == null ? 0.48 : 1,
+        child: GestureDetector(
+          onTap: onTap,
+          child: Container(
+            margin: const EdgeInsets.symmetric(horizontal: 4),
+            padding: const EdgeInsets.symmetric(vertical: 6),
+            decoration: BoxDecoration(
+              gradient: LinearGradient(
+                begin: Alignment.topLeft,
+                end: Alignment.bottomRight,
+                colors: colors,
               ),
-            ],
-          ),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(icon, color: Colors.white, size: 26),
-              const SizedBox(height: 6),
-              Text(
-                label,
-                style: const TextStyle(
-                  color: Colors.white,
-                  fontWeight: FontWeight.w900,
-                  fontSize: 10,
-                  letterSpacing: 0.5,
+              borderRadius: BorderRadius.circular(11),
+              border: Border.all(
+                color: Colors.white.withValues(alpha: 0.2),
+                width: 1,
+              ),
+              boxShadow: [
+                BoxShadow(
+                  color: colors[1].withValues(alpha: 0.5),
+                  blurRadius: 8,
+                  offset: const Offset(0, 4),
                 ),
-              ),
-            ],
+              ],
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(icon, color: Colors.white, size: 22),
+                const SizedBox(height: 3),
+                Text(
+                  label,
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontWeight: FontWeight.w900,
+                    fontSize: 9,
+                    letterSpacing: 0.5,
+                  ),
+                ),
+              ],
+            ),
           ),
         ),
       ),
@@ -171,16 +214,9 @@ class _RetroCounter extends StatelessWidget {
       decoration: BoxDecoration(
         color: const Color(0xFF0F172A), // Very dark slate
         borderRadius: BorderRadius.circular(4), // Square look
-        border: Border.all(
-          color: const Color(0xFF334155),
-          width: 2,
-        ),
+        border: Border.all(color: const Color(0xFF334155), width: 2),
         boxShadow: const [
-          BoxShadow(
-            color: Colors.black54,
-            blurRadius: 4,
-            offset: Offset(0, 2),
-          ),
+          BoxShadow(color: Colors.black54, blurRadius: 4, offset: Offset(0, 2)),
         ],
       ),
       child: Column(
@@ -208,13 +244,4 @@ class _RetroCounter extends StatelessWidget {
       ),
     );
   }
-}
-
-void _soon(BuildContext context) {
-  ScaffoldMessenger.of(context)
-    ..hideCurrentSnackBar()
-    ..showSnackBar(const SnackBar(
-      duration: Duration(milliseconds: 800),
-      content: Text('Próximamente'),
-    ));
 }

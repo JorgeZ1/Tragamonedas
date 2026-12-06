@@ -32,12 +32,16 @@ class AppDatabase {
     return factory.openDatabase(
       dbPath,
       options: OpenDatabaseOptions(
-        version: 1,
+        version: 4,
         onCreate: (db, v) async {
           await db.execute('''
             CREATE TABLE wallet (
               id INTEGER PRIMARY KEY CHECK (id = 1),
-              credits INTEGER NOT NULL
+              credits INTEGER NOT NULL,
+              last_reward_claimed INTEGER,
+              last_seen_wall INTEGER,
+              ad_reward_day TEXT,
+              ad_rewards_claimed INTEGER NOT NULL DEFAULT 0
             )
           ''');
           await db.execute('''
@@ -47,10 +51,34 @@ class AppDatabase {
               total_bet INTEGER NOT NULL,
               prize INTEGER NOT NULL,
               was_event INTEGER NOT NULL,
-              event_type TEXT
+              event_type TEXT,
+              spin_kind TEXT NOT NULL DEFAULT 'normal'
             )
           ''');
-          await db.insert('wallet', {'id': 1, 'credits': 100});
+          await db.insert('wallet', {'id': 1, 'credits': 2000});
+        },
+        onUpgrade: (db, oldVersion, newVersion) async {
+          if (oldVersion < 2) {
+            await db.execute(
+              'ALTER TABLE wallet ADD COLUMN last_reward_claimed INTEGER',
+            );
+            await db.execute(
+              'ALTER TABLE wallet ADD COLUMN last_seen_wall INTEGER',
+            );
+          }
+          if (oldVersion < 3) {
+            await db.execute(
+              'ALTER TABLE wallet ADD COLUMN ad_reward_day TEXT',
+            );
+            await db.execute(
+              'ALTER TABLE wallet ADD COLUMN ad_rewards_claimed INTEGER NOT NULL DEFAULT 0',
+            );
+          }
+          if (oldVersion < 4) {
+            await db.execute(
+              "ALTER TABLE spins ADD COLUMN spin_kind TEXT NOT NULL DEFAULT 'normal'",
+            );
+          }
         },
       ),
     );
