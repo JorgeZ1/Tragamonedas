@@ -26,13 +26,14 @@ class GameState {
   // Double-up state
   final bool doublingActive;
   final String? doubleHighlight; // 'left' | 'right' | null
-  final String? doubleWinner;    // 'left' | 'right' | null
+  final String? doubleWinner; // 'left' | 'right' | null
   final DoubleResult doubleResult;
 
   final bool flashCredits;
 
   // Reward cooldown
   final DateTime? lastRewardClaimed;
+  final int adsClaimedToday;
 
   const GameState({
     required this.credits,
@@ -58,10 +59,11 @@ class GameState {
     required this.doubleResult,
     required this.flashCredits,
     required this.lastRewardClaimed,
+    required this.adsClaimedToday,
   });
 
   factory GameState.initial({
-    int credits = 100,
+    int credits = 2000,
     required List<GameSymbol> board,
   }) {
     return GameState(
@@ -88,13 +90,19 @@ class GameState {
       doubleResult: DoubleResult.none,
       flashCredits: false,
       lastRewardClaimed: null,
+      adsClaimedToday: 0,
     );
   }
 
-  int get totalSelectedBet =>
-      selectedBets.values.fold<int>(0, (a, b) => a + b);
-  int get totalLastBet =>
-      lastBet.values.fold<int>(0, (a, b) => a + b);
+  int get totalSelectedBet => selectedBets.values.fold<int>(0, (a, b) => a + b);
+  int get totalLastBet => lastBet.values.fold<int>(0, (a, b) => a + b);
+
+  /// Saldo que el jugador todavía puede apostar. Before START the bet remains
+  /// transactionally uncommitted, but the counter behaves like a machine tray.
+  int get displayCredits {
+    final isPreparingBet = phase == SpinPhase.idle && winnings == 0;
+    return isPreparingBet ? credits - totalSelectedBet : credits;
+  }
 
   bool get isBusy =>
       phase == SpinPhase.spinning ||
@@ -128,6 +136,7 @@ class GameState {
     DoubleResult? doubleResult,
     bool? flashCredits,
     Object? lastRewardClaimed = _sentinel,
+    int? adsClaimedToday,
   }) {
     return GameState(
       credits: credits ?? this.credits,
@@ -167,6 +176,7 @@ class GameState {
       lastRewardClaimed: identical(lastRewardClaimed, _sentinel)
           ? this.lastRewardClaimed
           : lastRewardClaimed as DateTime?,
+      adsClaimedToday: adsClaimedToday ?? this.adsClaimedToday,
     );
   }
 }

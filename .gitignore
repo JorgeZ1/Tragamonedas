@@ -43,3 +43,19 @@ app.*.map.json
 /android/app/debug
 /android/app/profile
 /android/app/release
+
+# Android release signing credentials
+/android/key.properties
+/android/*.jks
+/android/*.keystore
+/android/app/*.jks
+/android/app/*.keystore
+
+# Local work / scratch
+/tmp/
+/work/
+.wrangler/
+.dev.vars
+.claude/worktrees/
+/*.png
+*.db

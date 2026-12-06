@@ -1,0 +1,11 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "tragamonedas-supabase-keepalive",
+  "main": "src/index.js",
+  "compatibility_date": "2026-08-30",
+  "triggers": {
+    // Every day at 15:17 UTC (09:17 Mexico City). A daily request gives
+    // ample margin before the 7-day inactivity window on Supabase Free.
+    "crons": ["17 15 * * *"]
+  }
+}

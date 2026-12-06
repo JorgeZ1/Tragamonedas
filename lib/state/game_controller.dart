@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/scheduler.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../data/db/credits_dao.dart';
@@ -15,30 +16,56 @@ class GameController extends StateNotifier<GameState> {
     required StatsDao statsDao,
     required SpinEngine engine,
     required int initialCredits,
-  })  : _creditsDao = creditsDao,
-        _statsDao = statsDao,
-        _engine = engine,
-        super(GameState.initial(
-          credits: initialCredits,
-          board: engine.buildBoard(),
-        ));
+    DateTime? initialRewardClaimed,
+    int initialAdsClaimedToday = 0,
+  }) : _creditsDao = creditsDao,
+       _statsDao = statsDao,
+       _engine = engine,
+       super(
+         GameState.initial(
+           credits: initialCredits,
+           board: engine.buildBoard(),
+         ).copyWith(
+           lastRewardClaimed: initialRewardClaimed,
+           adsClaimedToday: initialAdsClaimedToday,
+         ),
+       );
 
   final CreditsDao _creditsDao;
   final StatsDao _statsDao;
   final SpinEngine _engine;
 
   Timer? _stepTimer;
+  Completer<void>? _doubleUpCompletion;
+  var _referenceSpinGeneration = 0;
+  var _spinInProgress = false;
+  var _doubleUpInProgress = false;
+  var _cashoutInProgress = false;
+  var _rewardClaimInProgress = false;
+  var _adRewardClaimInProgress = false;
 
   @override
   void dispose() {
     _stepTimer?.cancel();
+    final completion = _doubleUpCompletion;
+    if (completion != null && !completion.isCompleted) completion.complete();
+    _referenceSpinGeneration++;
     super.dispose();
   }
 
   // ───────────────────────── Reward ───────────────────────────────
 
   static const int _rewardAmount = 100;
-  static const Duration _rewardCooldown = Duration(minutes: 5);
+  static const Duration _rewardCooldown = Duration(hours: 4);
+  static const List<int> adRewardAmounts = [200, 400, 600, 1000];
+  static const int adRewardDailyLimit = 4;
+
+  /// Reward for the next completed rewarded ad. The real ad SDK must call
+  /// [claimAdReward] only from its verified reward callback.
+  static int adRewardForClaim(int completedToday) {
+    final index = completedToday.clamp(0, adRewardAmounts.length - 1) as int;
+    return adRewardAmounts[index];
+  }
 
   /// Returns true if the reward button is currently available.
   bool get canClaimReward {
@@ -56,49 +83,84 @@ class GameController extends StateNotifier<GameState> {
     return remaining.inSeconds.clamp(0, _rewardCooldown.inSeconds);
   }
 
-  void claimReward() {
-    if (!canClaimReward) return;
-    final newCredits = state.credits + _rewardAmount;
-    soundService.play(SoundEffect.cashout);
-    state = state.copyWith(
-      credits: newCredits,
-      lastRewardClaimed: DateTime.now(),
-      flashCredits: true,
-    );
-    _persistCredits();
-    Future.delayed(const Duration(milliseconds: 350), () {
-      if (!mounted) return;
-      state = state.copyWith(flashCredits: false);
-    });
+  Future<void> claimReward() async {
+    if (_rewardClaimInProgress || !canClaimReward) return;
+    _rewardClaimInProgress = true;
+    try {
+      final claim = await _creditsDao.claimTimedReward(
+        amount: _rewardAmount,
+        cooldown: _rewardCooldown,
+      );
+      if (claim == null || !mounted) return;
+      soundService.play(SoundEffect.cashout);
+      state = state.copyWith(
+        credits: claim.credits,
+        lastRewardClaimed: claim.claimedAt,
+        flashCredits: true,
+      );
+      Future.delayed(const Duration(milliseconds: 350), () {
+        if (!mounted) return;
+        state = state.copyWith(flashCredits: false);
+      });
+    } finally {
+      _rewardClaimInProgress = false;
+    }
+  }
+
+  bool get canClaimAdReward =>
+      !state.isBusy && state.adsClaimedToday < adRewardDailyLimit;
+
+  Future<bool> claimAdReward() async {
+    if (_adRewardClaimInProgress || !canClaimAdReward) return false;
+    _adRewardClaimInProgress = true;
+    try {
+      final claim = await _creditsDao.claimDailyAdReward(
+        amount: adRewardForClaim(state.adsClaimedToday),
+        dailyLimit: adRewardDailyLimit,
+      );
+      if (claim == null || !mounted) return false;
+      soundService.play(SoundEffect.cashout);
+      state = state.copyWith(
+        credits: claim.credits,
+        adsClaimedToday: claim.dailyCount,
+        flashCredits: true,
+      );
+      Future.delayed(const Duration(milliseconds: 350), () {
+        if (!mounted) return;
+        state = state.copyWith(flashCredits: false);
+      });
+      return true;
+    } finally {
+      _adRewardClaimInProgress = false;
+    }
   }
 
   // ───────────────────────────── Bets ─────────────────────────────
 
   static const int _maxBetPerSymbol = 10;
 
-  void placeBet(String type) {
-    if (state.isBusy || state.winnings > 0) return;
+  bool placeBet(String type) {
+    if (state.isBusy || state.winnings > 0) return false;
     final current = state.selectedBets[type] ?? 0;
     // Límite máximo por símbolo
     if (current >= _maxBetPerSymbol) {
       soundService.play(SoundEffect.betLimit);
-      return;
+      return false;
     }
     // Validar crédito disponible antes de aceptar la apuesta
     if (state.credits <= state.totalSelectedBet) {
       soundService.play(SoundEffect.betLimit);
-      return;
+      return false;
     }
     final next = Map<String, int>.from(state.selectedBets);
     next[type] = current + 1;
     state = state.copyWith(selectedBets: next);
-    soundService.play(SoundEffect.bet);
+    soundService.playFruitSelector(type);
+    return true;
   }
 
   void clearBetsAndHighlights() {
-    state = state.copyWith(
-      selectedBets: const {},
-    );
+    state = state.copyWith(selectedBets: const {});
   }
 
   // ─────────────────────────── Messages ───────────────────────────
@@ -124,7 +186,7 @@ class GameController extends StateNotifier<GameState> {
   // ─────────────────────────── Spin ───────────────────────────────
 
   Future<void> playOrDouble() async {
-    if (state.isBusy) return;
+    if (state.isBusy || _spinInProgress || _cashoutInProgress) return;
 
     if (state.canDouble) {
       _startDoubleUp();
@@ -142,18 +204,35 @@ class GameController extends StateNotifier<GameState> {
     if (state.totalSelectedBet == 0) return;
     if (state.credits < state.totalSelectedBet) return;
 
-    await _spin(free: false);
+    _spinInProgress = true;
+    try {
+      await _spin(free: false);
+    } finally {
+      _spinInProgress = false;
+    }
   }
 
   Future<void> _spin({required bool free}) async {
+    BalanceSnapshot? balanceSnapshot;
+    try {
+      balanceSnapshot = await _statsDao.readBalanceSnapshot();
+    } catch (_) {
+      // A statistics read must never consume a bet or prevent a spin.
+    }
+    if (!mounted) return;
     final cost = state.totalSelectedBet;
     if (!free) {
+      final committedCredits = await _creditsDao.tryDebit(cost);
+      if (committedCredits == null || !mounted) {
+        final actualCredits = await _creditsDao.read();
+        if (mounted) state = state.copyWith(credits: actualCredits);
+        return;
+      }
       state = state.copyWith(
         lastBet: Map.from(state.selectedBets),
-        credits: state.credits - cost,
+        credits: committedCredits,
         lastWin: 0,
       );
-      _persistCredits();
     }
 
     state = state.copyWith(
@@ -162,11 +241,28 @@ class GameController extends StateNotifier<GameState> {
       eventWonSlots: const {},
     );
     _hideMessage();
-    soundService.startSpinLoop();
 
-    final totalSteps = _engine.randomTotalSteps();
-    await _runLightLoop(
-      totalSteps: totalSteps,
+    final targetLightIndex = _engine.pickMainTarget(
+      board: state.symbolsOnBoard,
+      selectedBets: state.selectedBets,
+      balance: balanceSnapshot == null
+          ? null
+          : SpinBalanceContext(
+              recentBet: balanceSnapshot.recentBet,
+              recentPrize: balanceSnapshot.recentPrize,
+              lossStreak: balanceSnapshot.lossStreak,
+              winStreak: balanceSnapshot.winStreak,
+              sampleSize: balanceSnapshot.sampleSize,
+              spinsSinceEvent: balanceSnapshot.spinsSinceEvent,
+            ),
+    );
+    final timeline = SpinEngine.referenceSpinTimeline(
+      _engine.referenceStepsToTarget(state.currentLightIndex, targetLightIndex),
+    );
+    await soundService.startReferenceSpin();
+    await _runAudioTimeline(
+      timeline: timeline,
+      durationMs: SpinEngine.referenceSpinDurationMs,
       onStep: (step) {
         final slotId = kLightPath[state.currentLightIndex];
         state = state.copyWith(activeSlotId: slotId);
@@ -175,7 +271,7 @@ class GameController extends StateNotifier<GameState> {
         );
       },
     );
-    soundService.stopSpinLoop();
+    await soundService.waitForReferenceSpinEnd();
 
     await _resolveSpin(free: free);
   }
@@ -193,46 +289,59 @@ class GameController extends StateNotifier<GameState> {
         winnings: state.winnings + prize,
         lastWin: prize,
         winnerSlots: {winningSlotId},
+        phase: SpinPhase.idle,
+        activeSlotId: null,
       );
       _showMessage(winningSymbol.display, '¡GANASTE!', '+$prize');
-      soundService.play(
-          winningSymbol.prize >= 40 ? SoundEffect.bigWin : SoundEffect.win);
+      unawaited(soundService.startPendingWinLoop());
 
-      _statsDao.recordSpin(SpinRecord(
-        totalBet: free ? 0 : state.totalSelectedBet,
-        prize: prize,
-        wasEvent: false,
-      ));
+      if (!free) {
+        await _recordSpin(
+          SpinRecord(
+            totalBet: state.totalSelectedBet,
+            prize: prize,
+            wasEvent: false,
+          ),
+        );
+      }
 
       if (free) {
         await Future.delayed(const Duration(milliseconds: 1500));
-        await _endSpecialEvent('TIRO GRATIS TERMINADO', state.lastWin);
+        await _endSpecialEvent(
+          'TIRO GRATIS TERMINADO',
+          state.lastWin,
+          eventType: 'free_spin',
+        );
         return;
       }
 
-      await Future.delayed(const Duration(milliseconds: 2500));
-      _afterSpinFinalize();
+      Future.delayed(const Duration(milliseconds: 2500), () {
+        if (mounted && !state.doublingActive) _hideMessage();
+      });
       return;
     }
 
-    if (winningSymbol.isOnceMore && state.phase != SpinPhase.event) {
-      await _triggerSpecialEvent();
+    if (winningSymbol.isOnceMore && !free) {
+      await _triggerSpecialEvent(winningSlotId);
       return;
     }
 
-    _showMessage(winningSymbol.display, 'NO HUBO SUERTE');
-    soundService.play(SoundEffect.lose);
-    _statsDao.recordSpin(SpinRecord(
-      totalBet: free ? 0 : state.totalSelectedBet,
-      prize: 0,
-      wasEvent: false,
-    ));
+    if (!free) {
+      await _recordSpin(
+        SpinRecord(totalBet: state.totalSelectedBet, prize: 0, wasEvent: false),
+      );
+    }
     if (free) {
       await Future.delayed(const Duration(milliseconds: 1500));
-      await _endSpecialEvent('TIRO GRATIS TERMINADO', 0);
+      await _endSpecialEvent(
+        'TIRO GRATIS TERMINADO',
+        0,
+        eventType: 'free_spin',
+      );
       return;
     }
-    await Future.delayed(const Duration(milliseconds: 2500));
+    // Una tirada normal sin premio termina en seco, como en la máquina:
+    // no hay sonido, mensaje ni pausa antes de permitir la siguiente apuesta.
     _afterSpinFinalize();
   }
 
@@ -241,15 +350,29 @@ class GameController extends StateNotifier<GameState> {
     state = state.copyWith(
       phase: SpinPhase.idle,
       activeSlotId: null,
-      winnerSlots: const {},
+      winnerSlots: keepBets ? state.winnerSlots : const {},
       selectedBets: keepBets ? state.selectedBets : const {},
     );
     _hideMessage();
   }
 
+  /// Statistics must not make an already-paid game round fail.
+  Future<void> _recordSpin(SpinRecord record) async {
+    try {
+      await _statsDao.recordSpin(record);
+    } catch (_) {
+      // The next round can still be played if local history is unavailable.
+    }
+  }
+
   // ──────────────────────── Special Events ────────────────────────
 
-  Future<void> _triggerSpecialEvent() async {
+  Future<void> _triggerSpecialEvent(int triggerSlotId) async {
+    state = state.copyWith(winnerSlots: {triggerSlotId});
+    _showMessage('ONCE MORE', '¡EVENTO ESPECIAL!', '¡PREPÁRATE!');
+    soundService.play(SoundEffect.onceMore);
+    await Future.delayed(const Duration(milliseconds: 2100));
+
     if (state.totalSelectedBet == 0) {
       _showMessage('🤔', '¡HAZ UNA APUESTA!', 'PARA JUGAR EL EVENTO');
       await Future.delayed(const Duration(seconds: 2));
@@ -269,8 +392,6 @@ class GameController extends StateNotifier<GameState> {
       winnerSlots: const {},
       eventWonSlots: const {},
     );
-    soundService.play(SoundEffect.special);
-
     final chosen = _engine.pickSpecialEvent();
     switch (chosen) {
       case 'snake':
@@ -289,14 +410,16 @@ class GameController extends StateNotifier<GameState> {
     _showMessage('🐍', '¡CULEBRITA!', '¡AHÍ VIENE!');
     await Future.delayed(const Duration(seconds: 2));
 
-    final totalSteps = _engine.randomSnakeSteps();
+    final totalSteps = _engine.randomSnakeReferenceSteps(
+      currentLightIndex: state.currentLightIndex,
+      board: state.symbolsOnBoard,
+    );
     final n = kLightPath.length;
 
-    soundService.startSpinLoop();
-    await _runLightLoop(
-      totalSteps: totalSteps,
-      initialSpeed: 50,
-      slowdownAdditive: true,
+    await soundService.startReferenceSpin();
+    await _runAudioTimeline(
+      timeline: SpinEngine.referenceSpinTimeline(totalSteps),
+      durationMs: SpinEngine.referenceSpinDurationMs,
       onStep: (step) {
         final head = state.currentLightIndex;
         final parts = {
@@ -313,7 +436,7 @@ class GameController extends StateNotifier<GameState> {
         );
       },
     );
-    soundService.stopSpinLoop();
+    await soundService.waitForReferenceSpinEnd();
 
     final finalHeadIndex = (state.currentLightIndex - 1 + n) % n;
     final partsIndices = _engine.snakePartsFromHead(finalHeadIndex);
@@ -330,41 +453,36 @@ class GameController extends StateNotifier<GameState> {
       }
     }
 
-    if (totalSnakePrize > 0) soundService.play(SoundEffect.bigWin);
     state = state.copyWith(
       winnerSlots: winners,
       eventWonSlots: winners,
       activeSnakeSlots: const {},
       winnings: state.winnings + totalSnakePrize,
     );
+    soundService.playEventLanding();
+    await Future.delayed(const Duration(milliseconds: 360));
+    if (totalSnakePrize == 0) soundService.play(SoundEffect.lose);
 
-    _statsDao.recordSpin(SpinRecord(
-      totalBet: state.totalSelectedBet,
-      prize: totalSnakePrize,
-      wasEvent: true,
+    await _endSpecialEvent(
+      'CULEBRITA TERMINADA',
+      totalSnakePrize,
       eventType: 'snake',
-    ));
-
-    await _endSpecialEvent('CULEBRITA TERMINADA', totalSnakePrize);
+    );
   }
 
   Future<void> _threePrizesEvent() async {
     _showMessage('🌟', '¡RULETA LOCA!', '3 PREMIOS AL AZAR');
     await Future.delayed(const Duration(seconds: 2));
 
-    final targets = _engine.pickThreePrizeTargets(
-      board: state.symbolsOnBoard,
-      selectedBets: state.selectedBets,
-    );
+    final targets = _engine.pickThreePrizeTargets(board: state.symbolsOnBoard);
 
     if (targets.isEmpty) {
-      await _endSpecialEvent('SIN PREMIOS APOSTADOS', 0);
-      _statsDao.recordSpin(SpinRecord(
-        totalBet: state.totalSelectedBet,
-        prize: 0,
-        wasEvent: true,
+      soundService.play(SoundEffect.lose);
+      await _endSpecialEvent(
+        'SIN PREMIOS APOSTADOS',
+        0,
         eventType: 'three_prizes',
-      ));
+      );
       return;
     }
 
@@ -373,20 +491,26 @@ class GameController extends StateNotifier<GameState> {
 
     for (final targetSlotId in targets) {
       final targetLightIndex = kLightPath.indexOf(targetSlotId);
-      final stepsTotal =
-          _engine.stepsToTarget(state.currentLightIndex, targetLightIndex);
+      final stepsTotal = _engine.referenceStepsToTarget(
+        state.currentLightIndex,
+        targetLightIndex,
+      );
 
-      await _runLightLoop(
-        totalSteps: stepsTotal,
+      await soundService.startReferenceSpin();
+      await _runAudioTimeline(
+        timeline: SpinEngine.referenceSpinTimeline(stepsTotal),
+        durationMs: SpinEngine.referenceSpinDurationMs,
         onStep: (step) {
           state = state.copyWith(
-              activeSlotId: kLightPath[state.currentLightIndex]);
+            activeSlotId: kLightPath[state.currentLightIndex],
+          );
           state = state.copyWith(
             currentLightIndex:
                 (state.currentLightIndex + 1) % kLightPath.length,
           );
         },
       );
+      await soundService.waitForReferenceSpinEnd();
 
       final symbol = state.symbolsOnBoard[targetSlotId];
       final bet = state.selectedBets[symbol.effectiveType] ?? 0;
@@ -399,17 +523,16 @@ class GameController extends StateNotifier<GameState> {
         winnerSlots: {targetSlotId},
         eventWonSlots: winners,
       );
-      await Future.delayed(const Duration(milliseconds: 1500));
+      soundService.playEventLanding();
+      await Future.delayed(const Duration(milliseconds: 360));
+      await Future.delayed(const Duration(milliseconds: 1140));
     }
 
-    _statsDao.recordSpin(SpinRecord(
-      totalBet: state.totalSelectedBet,
-      prize: totalEventWinnings,
-      wasEvent: true,
+    await _endSpecialEvent(
+      'RULETA TERMINADA',
+      totalEventWinnings,
       eventType: 'three_prizes',
-    ));
-
-    await _endSpecialEvent('RULETA TERMINADA', totalEventWinnings);
+    );
   }
 
   Future<void> _freeSpinEvent() async {
@@ -418,76 +541,86 @@ class GameController extends StateNotifier<GameState> {
     await _spin(free: true);
   }
 
-  Future<void> _endSpecialEvent(String message, int eventWinnings) async {
+  Future<void> _endSpecialEvent(
+    String message,
+    int eventWinnings, {
+    required String eventType,
+  }) async {
+    await _recordSpin(
+      SpinRecord(
+        totalBet: state.totalSelectedBet,
+        prize: eventWinnings,
+        wasEvent: true,
+        eventType: eventType,
+        kind: SpinKind.specialEvent,
+      ),
+    );
     _showMessage('💰', message, '+$eventWinnings');
-    await Future.delayed(const Duration(milliseconds: 2500));
-
+    final keepPrize = state.winnings > 0;
     state = state.copyWith(
       phase: SpinPhase.idle,
       activeSlotId: null,
       activeSnakeSlots: const {},
-      winnerSlots: const {},
-      eventWonSlots: const {},
+      winnerSlots: keepPrize ? state.winnerSlots : const {},
+      eventWonSlots: keepPrize ? state.eventWonSlots : const {},
       deactivatedSlots: const {},
       lastWin: eventWinnings,
-      lastBet: const {},
       selectedBets: state.winnings > 0 ? state.selectedBets : const {},
     );
-    _hideMessage();
+    if (eventWinnings > 0) {
+      unawaited(soundService.startPendingWinLoop());
+    }
+    Future.delayed(const Duration(milliseconds: 2500), () {
+      if (mounted && !state.doublingActive) _hideMessage();
+    });
   }
 
   // ─────────────────────── Light loop helper ──────────────────────
 
-  Future<void> _runLightLoop({
-    required int totalSteps,
+  /// Advances from an absolute audio event list on display frames. Late
+  /// frames catch up immediately, so timing never drifts over the 5.72 s spin.
+  Future<void> _runAudioTimeline({
+    required List<Duration> timeline,
+    required int durationMs,
     required void Function(int step) onStep,
-    int initialSpeed = 120,
-    bool slowdownAdditive = false,
   }) {
     final completer = Completer<void>();
+    final generation = ++_referenceSpinGeneration;
+    final clock = Stopwatch()..start();
     var step = 0;
 
-    void schedule() {
-      final delay = slowdownAdditive
-          ? _snakeDelay(step: step, totalSteps: totalSteps,
-              baseSpeed: initialSpeed)
-          : SpinEngine.stepDelayMs(
-              currentStep: step,
-              totalSteps: totalSteps,
-              initialSpeed: initialSpeed,
-            );
+    void frame(Duration _) {
+      if (!mounted || generation != _referenceSpinGeneration) {
+        if (!completer.isCompleted) completer.complete();
+        return;
+      }
 
-      _stepTimer = Timer(Duration(milliseconds: delay), () {
+      final elapsed = clock.elapsed;
+      while (step < timeline.length && timeline[step] <= elapsed) {
         onStep(step);
         step++;
-        if (step < totalSteps) {
-          schedule();
-        } else {
-          completer.complete();
-        }
-      });
+      }
+
+      if (elapsed.inMilliseconds >= durationMs) {
+        if (!completer.isCompleted) completer.complete();
+        return;
+      }
+      SchedulerBinding.instance.scheduleFrameCallback(frame);
     }
 
-    schedule();
+    SchedulerBinding.instance.scheduleFrameCallback(frame);
     return completer.future;
-  }
-
-  int _snakeDelay({
-    required int step,
-    required int totalSteps,
-    required int baseSpeed,
-  }) {
-    var speed = baseSpeed;
-    if (step > totalSteps - 15) speed += 15 * (step - (totalSteps - 15));
-    return speed.clamp(20, 600);
   }
 
   // ──────────────────────── Double Up ─────────────────────────────
 
   void _startDoubleUp() {
+    soundService.stopPendingWinLoop();
     state = state.copyWith(
       doublingActive: true,
       phase: SpinPhase.doubling,
+      winnerSlots: const {},
+      eventWonSlots: const {},
       doubleHighlight: null,
       doubleWinner: null,
       doubleResult: DoubleResult.none,
@@ -496,62 +629,97 @@ class GameController extends StateNotifier<GameState> {
   }
 
   Future<void> chooseDouble(String choice) async {
-    if (!state.doublingActive) return;
+    if (_doubleUpInProgress || !state.doublingActive) return;
     if (state.doubleResult != DoubleResult.none) return;
     if (state.doubleWinner != null) return; // animation in progress
 
-    final steps = _engine.randomDoubleSteps();
-    var current = DateTime.now().microsecondsSinceEpoch.isEven ? 'left' : 'right';
-    var currentStep = 0;
-    var speed = 50;
+    _doubleUpInProgress = true;
+    try {
+      // Locks both physical arrows immediately, before the first timer tick.
+      state = state.copyWith(doubleHighlight: choice);
 
-    final completer = Completer<void>();
+      final winner = _engine.pickDoubleWinner();
+      var steps = _engine.randomDoubleSteps();
+      var current = DateTime.now().microsecondsSinceEpoch.isEven
+          ? 'left'
+          : 'right';
+      final lastWithCurrentSteps = steps.isOdd
+          ? current
+          : (current == 'left' ? 'right' : 'left');
+      if (lastWithCurrentSteps != winner) steps++;
+      var currentStep = 0;
 
-    void run() {
-      _stepTimer = Timer(Duration(milliseconds: speed), () {
-        state = state.copyWith(doubleHighlight: current);
-        current = current == 'left' ? 'right' : 'left';
-        currentStep++;
-        if (currentStep > steps - 5) speed += 30;
-        if (currentStep < steps) {
-          run();
-        } else {
-          completer.complete();
-        }
-      });
+      final completer = Completer<void>();
+      _doubleUpCompletion = completer;
+
+      void run() {
+        final speed = SpinEngine.doubleStepDelayMs(
+          currentStep: currentStep,
+          totalSteps: steps,
+        );
+        _stepTimer = Timer(Duration(milliseconds: speed), () {
+          if (!mounted) {
+            if (!completer.isCompleted) completer.complete();
+            return;
+          }
+          state = state.copyWith(doubleHighlight: current);
+          soundService.playDoubleStep(current);
+          current = current == 'left' ? 'right' : 'left';
+          currentStep++;
+          if (currentStep < steps) {
+            run();
+          } else {
+            completer.complete();
+          }
+        });
+      }
+
+      run();
+      await completer.future;
+      if (!mounted) return;
+
+      state = state.copyWith(
+        doubleWinner: winner,
+        doubleHighlight: winner,
+        doubleResult: choice == winner ? DoubleResult.won : DoubleResult.lost,
+      );
+
+      if (choice == winner) {
+        state = state.copyWith(winnings: state.winnings * 2);
+        unawaited(soundService.startPendingWinLoop());
+        await Future.delayed(const Duration(milliseconds: 1400));
+
+        // Una victoria no cierra DOBLAR: vuelve al modo de espera para que el
+        // jugador pueda arriesgar otra vez o retirar con COLLECT.
+        state = state.copyWith(
+          phase: SpinPhase.doubling,
+          doubleHighlight: null,
+          doubleWinner: null,
+          doubleResult: DoubleResult.none,
+        );
+        return;
+      } else {
+        soundService.stopPendingWinLoop();
+        state = state.copyWith(winnings: 0);
+        soundService.play(SoundEffect.doubleLose);
+      }
+
+      await Future.delayed(const Duration(seconds: 2));
+
+      state = state.copyWith(
+        doublingActive: false,
+        phase: SpinPhase.idle,
+        doubleHighlight: null,
+        doubleWinner: null,
+        doubleResult: DoubleResult.none,
+        lastWin: 0,
+        showLogo: true,
+        selectedBets: const {},
+      );
+    } finally {
+      _doubleUpCompletion = null;
+      _doubleUpInProgress = false;
     }
-
-    run();
-    await completer.future;
-
-    final winner = _engine.pickDoubleWinner();
-    state = state.copyWith(
-      doubleWinner: winner,
-      doubleHighlight: winner,
-      doubleResult: choice == winner ? DoubleResult.won : DoubleResult.lost,
-    );
-
-    if (choice == winner) {
-      state = state.copyWith(winnings: state.winnings * 2);
-      soundService.play(SoundEffect.doubleWin);
-    } else {
-      state = state.copyWith(winnings: 0);
-      soundService.play(SoundEffect.doubleLose);
-    }
-
-    await Future.delayed(const Duration(seconds: 2));
-
-    state = state.copyWith(
-      doublingActive: false,
-      phase: SpinPhase.idle,
-      doubleHighlight: null,
-      doubleWinner: null,
-      doubleResult: DoubleResult.none,
-      lastWin: 0,
-      showLogo: true,
-      selectedBets: const {},
-      lastBet: const {},
-    );
   }
 
   void cancelDoubleAndCashout() {
@@ -569,38 +737,38 @@ class GameController extends StateNotifier<GameState> {
 
   // ───────────────────────── Cashout ──────────────────────────────
 
-  void cashout() {
-    if (state.winnings == 0 || state.isBusy) return;
-    final newCredits = state.credits + state.winnings;
-    soundService.play(SoundEffect.cashout);
-    state = state.copyWith(
-      credits: newCredits,
-      winnings: 0,
-      lastWin: 0,
-      flashCredits: true,
-      selectedBets: const {},
-      lastBet: const {},
-    );
-    _persistCredits();
-    Future.delayed(const Duration(milliseconds: 350), () {
+  Future<void> cashout() async {
+    if (_cashoutInProgress || state.winnings == 0 || state.isBusy) return;
+    _cashoutInProgress = true;
+    try {
+      soundService.stopPendingWinLoop();
+      final collected = state.winnings;
+      final newCredits = await _creditsDao.addCredits(collected);
       if (!mounted) return;
-      state = state.copyWith(flashCredits: false);
-    });
+      state = state.copyWith(
+        credits: newCredits,
+        winnings: 0,
+        lastWin: 0,
+        flashCredits: true,
+        selectedBets: const {},
+        winnerSlots: const {},
+        eventWonSlots: const {},
+      );
+      Future.delayed(const Duration(milliseconds: 350), () {
+        if (!mounted) return;
+        state = state.copyWith(flashCredits: false);
+      });
+    } finally {
+      _cashoutInProgress = false;
+    }
   }
 
   // ───────────────────────── Persistence ──────────────────────────
 
-  Future<void> _persistCredits() async {
-    await _creditsDao.write(state.credits);
-  }
-
   Future<void> resetWallet({int credits = 100}) async {
     await _creditsDao.reset(credits: credits);
     await _statsDao.reset();
-    state = GameState.initial(
-      credits: credits,
-      board: _engine.buildBoard(),
-    );
+    state = GameState.initial(credits: credits, board: _engine.buildBoard());
   }
 
   void rebuildBoard() {
